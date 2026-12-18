@@ -342,16 +342,23 @@ fn arguments(settings: &ExportSettings) -> Result<(Vec<String>, PathBuf), String
     } else { PathBuf::from(&settings.output) };
     if let Some(parent) = output.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     let duration = settings.end - settings.start;
+    let copying_video = settings.kind == "video" && settings.copy_video;
+    let has_speed = settings.kind == "video"
+        && settings.effects.iter().any(|effect| effect.kind == "speed" && effect_bounds(settings, effect).is_some());
+    let limit_duration = !settings.single_frame || settings.kind == "video" || settings.kind == "gif";
     let mut args = vec!["-hide_banner".into(), "-y".into()];
     args.extend(["-ss".into(), format!("{:.6}", settings.start)]);
-    if !settings.single_frame || settings.kind == "video" || settings.kind == "gif" {
+    if copying_video || has_speed {
         args.extend(["-t".into(), format!("{:.6}", duration.max(0.001))]);
     }
     args.extend(["-i".into(), settings.input.clone()]);
+    if limit_duration && !copying_video {
+        let output_duration = if has_speed { expected_duration(settings) } else { duration.max(0.001) };
+        args.extend(["-t".into(), format!("{output_duration:.6}")]);
+    }
     if settings.kind == "video" {
         let enabled: Vec<_> = settings.audio.iter().filter(|a| a.enabled).collect();
         let graph = effect_graph(settings, &enabled);
-        let has_speed = settings.effects.iter().any(|effect| effect.kind == "speed" && effect_bounds(settings, effect).is_some());
         if let Some(graph) = &graph {
             args.extend(["-filter_complex".into(), graph.clone(), "-map".into(), "[vout]".into()]);
         } else {

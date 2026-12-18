@@ -1,6 +1,10 @@
 mod export;
 mod media;
 mod preview;
+#[cfg(target_os = "linux")]
+mod preview_http;
+#[cfg(target_os = "linux")]
+use tauri::Manager;
 mod system;
 mod update;
 
@@ -15,13 +19,20 @@ async fn open_media(path: String) -> Result<MediaInfo, String> {
 }
 
 #[tauri::command]
-async fn prepare_preview(path: String) -> Result<PreviewResult, String> {
-    tauri::async_runtime::spawn_blocking(move || preview::prepare(&path)).await.map_err(|e| e.to_string())?
+async fn prepare_preview(path: String, force_proxy: Option<bool>) -> Result<PreviewResult, String> {
+    tauri::async_runtime::spawn_blocking(move || preview::prepare(&path, force_proxy.unwrap_or(false))).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn prepare_audio_previews(path: String) -> Result<Vec<AudioPreview>, String> {
     tauri::async_runtime::spawn_blocking(move || preview::audio_previews(&path)).await.map_err(|e| e.to_string())?
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn prepare_audio_chunk(path: String, chunk: u32, rate: f64) -> Result<Vec<AudioPreview>, String> {
+    tauri::async_runtime::spawn_blocking(move || preview::audio_chunk(&path, chunk, rate))
+        .await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -30,8 +41,8 @@ async fn generate_thumbnails(path: String) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-fn encoder_support() -> Result<EncoderSupport, String> {
-    media::encoders()
+async fn encoder_support() -> Result<EncoderSupport, String> {
+    tauri::async_runtime::spawn_blocking(media::encoders).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -44,14 +55,20 @@ fn load_settings() -> Value {
     system::load_settings()
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[tauri::command]
+async fn system_accent() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(system::system_accent).await.ok().flatten()
+}
+
 #[tauri::command]
 fn save_settings(settings: Value) -> Result<(), String> {
     system::save_settings(settings)
 }
 
 #[tauri::command]
-fn reveal_file(path: String) -> Result<(), String> {
-    system::reveal(&path)
+async fn reveal_file(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || system::reveal(&path)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -83,19 +100,30 @@ fn take_update_error() -> Option<String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = builder.setup(|app| {
+        media::set_resource_dir(app.path().resource_dir()?);
+        preview_http::start()?;
+        Ok(())
+    });
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.register_uri_scheme_protocol("media", |_context, request| preview::respond(request));
+    builder.plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Jobs::default())
-        .register_uri_scheme_protocol("media", |_context, request| preview::respond(request))
         .invoke_handler(tauri::generate_handler![
             open_media,
             prepare_preview,
             prepare_audio_previews,
+            #[cfg(target_os = "linux")]
+            prepare_audio_chunk,
             generate_thumbnails,
             encoder_support,
             initial_file,
             load_settings,
+            #[cfg(any(windows, target_os = "linux"))]
+            system_accent,
             save_settings,
             reveal_file,
             set_context_menu,

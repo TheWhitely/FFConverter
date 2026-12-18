@@ -6,6 +6,8 @@
   const icon = (name) => `<svg class="m-icon"><use href="#i-${name}"></use></svg>`;
   const desktop = Boolean(window.__TAURI__?.core);
   const api = desktop ? window.__TAURI__ : null;
+  const linuxDesktop = desktop && /Linux/.test(navigator.platform);
+  const systemAccentSupported = linuxDesktop || (desktop && /^Win/.test(navigator.platform));
   const invoke = (command, args = {}) => api.core.invoke(command, args);
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
   const escapeHtml = (value) => String(value).replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char]);
@@ -19,9 +21,9 @@
   const state = {
     duration: 41, position: 0, start: 0, end: 41, isDemo: true, playing: false, demoFrame: null, lastDemoTick: 0,
     cropRatio: 'free', crop: null, cropVisible: false, objectUrl: null, media: null, originalWidth: 1920, originalHeight: 1080,
-    audio: [], audioPlayers: [], audioContext: null, masterMuted: false, exportKind: 'video', activeJob: null, exportOutput: '', restoreExportModal: false,
+    audio: [], audioPlayers: [], audioContext: null, linuxAudio: null, masterMuted: false, exportKind: 'video', activeJob: null, exportOutput: '', restoreExportModal: false,
     loadToken: 0, settings: {}, settingsReady: false, encoderSupport: null, saveTimer: null, update: null, updateBusy: false,
-    updatePromptShown: false, scrubbing: false, resumeAfterScrub: false, previewSpeed: 1, snapping: true,
+    updatePromptShown: false, scrubbing: false, resumeAfterScrub: false, playbackRequest: 0, previewSpeed: 1, snapping: true,
     effects: [], deletedEffects: [], vfxTracks: 2, selectedEffect: null, nextEffectId: 1, blurEffectId: null,
     blurRegion: { x: .32, y: .24, width: .36, height: .46 }, blurVisible: false, blurAnimation: null, blurVideoFrame: null,
     colorHsv: { h: 340, s: .65, v: .98 }
@@ -87,6 +89,41 @@
     $('#color-hue').value = Math.round(state.colorHsv.h); setRangeFill($('#color-hue'));
     if (!$('#color-picker').hidden) drawColorField();
   }
+  let accentTimer = null, accentRevision = 0;
+  async function refreshSystemAccent(revision) {
+    if (revision !== accentRevision || !state.settings.followSystemAccent) return;
+    let color = null;
+    try { color = await invoke('system_accent'); } catch {}
+    if (revision !== accentRevision || !state.settings.followSystemAccent) return;
+
+    if (/^#[0-9a-f]{6}$/i.test(color || '')) {
+      if ($('#accent-color').value !== color.toLowerCase()) applyAccent(color);
+      $('#system-accent-status').textContent = 'Цвет обновляется вместе с темой';
+    } else {
+      $('#system-accent-status').textContent = 'Системный акцент недоступен';
+    }
+    accentTimer = setTimeout(() => refreshSystemAccent(revision), color ? 2000 : 5000);
+  }
+  function followSystemAccent(enabled) {
+    if (!systemAccentSupported) return;
+    clearTimeout(accentTimer);
+    const revision = ++accentRevision;
+    state.settings.followSystemAccent = enabled;
+    $('#system-accent-setting').checked = enabled;
+    $('#system-accent-status').textContent = enabled ? 'Определение цвета системы…' : 'Выбран вручную';
+    if (enabled) refreshSystemAccent(revision);
+    else applyAccent(state.settings.accentColor);
+  }
+  function selectCustomAccent(color) {
+    if (systemAccentSupported) {
+      state.settings.accentColor = color;
+      followSystemAccent(false);
+    } else {
+      applyAccent(color);
+    }
+    scheduleSave();
+  }
+
   const baseFileName = (name) => name.replace(/\.[^.]+$/, '');
   const sectionOpen = (id) => Boolean($(`#${id}-section`)?.open);
   function originalExtension() { return state.media?.name?.match(/\.([^.]+)$/)?.[1].toLowerCase() || 'mp4'; }
@@ -114,7 +151,7 @@
     const effects = state.exportKind === 'video' ? activeEffects() : [];
     const fast = $('#trim-mode button.active').dataset.mode === 'fast' && !effects.length;
     const codec = compression ? elements.codec.value : automaticCodec(extension), encoder = compression ? elements.encoder.value : 'CPU';
-    const copyVideo = state.exportKind === 'video' && !transformed && !effects.length && canCopyVideo(extension) && (fast || !compression);
+    const copyVideo = state.exportKind === 'video' && !transformed && !effects.length && canCopyVideo(extension) && fast;
     return {
       conversion, compression, resolution, crop, extension, width, height, transformed, fast, codec, encoder, copyVideo, effects,
       quality: compression ? Number(elements.quality.value) : 23,
@@ -254,7 +291,7 @@
     if (effect.kind === 'blur') {
       state.blurEffectId = effect.id;
       if (state.position < effect.start || state.position >= effect.end) seek(effect.start);
-      elements.video.pause(); stopDemoPlayback(); setPlaying(false);
+      pausePreview();
       $('#blur-range').value = effect.intensity; state.blurRegion = effect.area ? { ...effect.area } : { x: .32, y: .24, width: .36, height: .46 };
       state.blurVisible = Boolean(effect.area);
       $$('#blur-area-mode button').forEach((button) => { button.classList.toggle('is-active', button.dataset.area === (effect.area ? 'region' : 'full')); });
@@ -299,7 +336,8 @@
   }
   function syncEffectPlaybackRate() {
     const speed = effectAtPosition('speed'), rate = state.previewSpeed * (speed?.rate || 1);
-    elements.video.playbackRate = rate; state.audioPlayers.forEach((player) => { player.audio.playbackRate = rate; });
+    if (elements.video.playbackRate !== rate) elements.video.playbackRate = rate;
+    state.audioPlayers.forEach(({ audio }) => { if (audio.playbackRate !== rate) audio.playbackRate = rate; });
     $('#preview-effect-rate').hidden = !speed || speed.rate === 1;
     if (speed) $('#preview-effect-rate').textContent = `${speed.rate}× VFX`;
   }
@@ -326,25 +364,37 @@
     const duration = Math.max(state.duration, .001);
     elements.timeline.style.setProperty('--start', `${state.start / duration * 100}%`);
     elements.timeline.style.setProperty('--end', `${state.end / duration * 100}%`);
-    elements.timeline.style.setProperty('--position', `${state.position / duration * 100}%`);
-    $('#playback-current').textContent = formatTime(state.position, true);
     $('#playback-duration').textContent = formatTime(state.duration, true);
     $('#trim-start-time').textContent = `Начало ${formatTime(state.start, true)}`;
     $('#trim-end-time').textContent = `Конец ${formatTime(state.end, true)}`;
     $('#trim-length').textContent = `${(state.end - state.start).toFixed(1).replace('.', ',')} сек`;
-    $('#frame-time-label').textContent = `Позиция ${formatTime(state.position, true)}`;
     $$('.timeline-ruler span').forEach((span, index) => { span.textContent = formatTime(state.duration * index / 4); });
-    [[$('.trim-start'), state.start], [$('.trim-end'), state.end], [$('.playhead'), state.position]].forEach(([slider, value]) => {
+    [[$('.trim-start'), state.start], [$('.trim-end'), state.end]].forEach(([slider, value]) => {
       slider.setAttribute('aria-valuemax', state.duration.toFixed(2)); slider.setAttribute('aria-valuenow', value.toFixed(2)); slider.setAttribute('aria-valuetext', formatTime(value, true));
     });
+    $('.playhead').setAttribute('aria-valuemax', state.duration.toFixed(2));
+    updatePlaybackPosition();
     updateEffectClips();
+  }
+  function updatePlaybackPosition() {
+    const time = formatTime(state.position, true), playhead = $('.playhead');
+    elements.timeline.style.setProperty('--position', `${state.position / Math.max(state.duration, .001) * 100}%`);
+    $('#playback-current').textContent = time;
+    $('#frame-time-label').textContent = `Позиция ${time}`;
+    playhead.setAttribute('aria-valuenow', state.position.toFixed(2));
+    playhead.setAttribute('aria-valuetext', time);
   }
   function seek(value, fromVideo = false) {
     state.position = clamp(value, 0, state.duration);
-    if (!fromVideo && !state.isDemo && Number.isFinite(elements.video.duration)) {
-      state.audioPlayers.forEach((player) => player.audio.pause()); elements.video.currentTime = state.position;
+    if (!fromVideo && !state.isDemo && Number.isFinite(elements.video.duration)
+        && Math.abs(elements.video.currentTime - state.position) > .001) {
+      pauseAudioPlayers();
+      elements.video.currentTime = state.position;
     }
-    updateTimeline();
+    if (fromVideo) {
+      updatePlaybackPosition();
+      if (state.effects.length) updateEffectPreview();
+    } else updateTimeline();
     if (state.exportKind !== 'video' && $('#single-frame').checked) updateOutputName();
   }
   function scrubTo(value) { state.position = clamp(value, 0, state.duration); updateTimeline(); }
@@ -362,27 +412,62 @@
     if (state.position + elapsed >= state.end) { seek(state.start); setPlaying(false); return; }
     seek(state.position + elapsed); state.demoFrame = requestAnimationFrame(tickDemo);
   }
-  async function togglePlayback() {
-    if (state.playing) { if (state.isDemo) stopDemoPlayback(); else elements.video.pause(); setPlaying(false); return; }
-    if (!state.isDemo && !elements.video.src) return;
+  function pauseAudioPlayers() {
+    state.linuxAudio?.pause();
+    state.audioPlayers.forEach(({ audio }) => { if (!audio.paused) audio.pause(); });
+  }
+  function pausePreview() {
+    state.playbackRequest += 1;
+    setPlaying(false);
+    stopDemoPlayback();
+    stopBlurPreviewUpdates();
+    elements.video.pause();
+    pauseAudioPlayers();
+  }
+  function startPlayback(reportError = true) {
+    if (state.scrubbing || (!state.isDemo && !elements.video.getAttribute('src'))) return;
     if (state.position >= state.end || state.position < state.start) seek(state.start);
-    if (state.isDemo) { setPlaying(true); state.demoFrame = requestAnimationFrame(tickDemo); return; }
-    try {
-      if (elements.video.seeking) await new Promise((resolve) => elements.video.addEventListener('seeked', resolve, { once: true }));
-      setPlaying(true);
-      if (state.audioContext) await state.audioContext.resume();
-      syncEffectPlaybackRate();
-      await elements.video.play(); syncAudioPlayback();
-    } catch { state.audioPlayers.forEach((player) => player.audio.pause()); setPlaying(false); toast('Не удалось запустить предпросмотр.', 'warning'); }
+    setPlaying(true);
+    if (state.isDemo) { state.demoFrame = requestAnimationFrame(tickDemo); return; }
+
+    const request = ++state.playbackRequest;
+    if (state.linuxAudio) state.linuxAudio.activate();
+    else connectAudioPlayers();
+    if (state.audioContext && state.audioPlayers.length) {
+      state.audioContext.resume().catch((error) => console.warn('Не удалось возобновить звук предпросмотра:', error));
+    }
+    syncEffectPlaybackRate();
+    const playing = elements.video.play();
+    syncAudioPlayback();
+    playing.then(() => {
+      if (request === state.playbackRequest) syncAudioPlayback();
+    }).catch((error) => {
+      if (request !== state.playbackRequest) return;
+      pausePreview();
+      if (reportError && error.name !== 'AbortError') toast('Не удалось запустить предпросмотр.', 'warning');
+    });
+  }
+  function togglePlayback() {
+    if (state.playing) pausePreview();
+    else startPlayback();
   }
   function syncPreviewAudio() {
     const audible = state.audio.length ? state.audio.some((track) => track.enabled && track.volume > 0) : true;
-    if (state.audioPlayers.length) {
+    if (state.linuxAudio) {
+      elements.video.muted = true;
+      state.linuxAudio.setLevels(new Map(state.audio.map((track) => [
+        track.index, !state.masterMuted && track.enabled ? track.volume : 0
+      ])));
+    } else if (state.audioPlayers.length) {
       elements.video.muted = true;
       state.audioPlayers.forEach((player) => {
         const track = state.audio.find((item) => item.index === player.index), volume = !state.masterMuted && track?.enabled ? track.volume : 0;
-        if (player.gain) player.gain.gain.value = volume; else player.audio.volume = clamp(volume, 0, 1);
-        player.audio.muted = volume === 0;
+        if (player.gain) {
+          player.gain.gain.value = volume;
+        } else {
+          player.audio.volume = clamp(volume, 0, 1);
+          player.audio.muted = volume === 0;
+        }
       });
     } else {
       const first = state.audio[0]; elements.video.volume = first?.enabled ? clamp(first.volume, 0, 1) : 1;
@@ -392,14 +477,35 @@
     renderTimelineAudio();
   }
   function syncAudioPlayback() {
-    state.audioPlayers.forEach((player) => {
-      const audio = player.audio;
-      if (state.scrubbing || elements.video.seeking) { audio.pause(); return; }
-      if (Number.isFinite(audio.duration) && Math.abs(audio.currentTime - elements.video.currentTime) > .12) audio.currentTime = elements.video.currentTime;
-      if (state.playing && !elements.video.paused) audio.play().catch(() => {}); else audio.pause();
+    const video = elements.video;
+    if (state.scrubbing || video.seeking || !state.playing || video.paused) {
+      pauseAudioPlayers();
+      return;
+    }
+    if (state.linuxAudio) {
+      state.linuxAudio.sync(video.currentTime, video.playbackRate);
+      return;
+    }
+    state.audioPlayers.forEach(({ audio }) => {
+      if (Number.isFinite(audio.duration)) {
+        if (video.currentTime >= audio.duration) {
+          if (!audio.paused) audio.pause();
+          return;
+        }
+        if (!audio.seeking && Math.abs(audio.currentTime - video.currentTime) > .12) {
+          audio.currentTime = video.currentTime;
+        }
+      }
+      if (audio.paused && !audio.ended) {
+        audio.play().catch((error) => {
+          if (error.name !== 'AbortError') console.warn('Не удалось воспроизвести дорожку предпросмотра:', error);
+        });
+      }
     });
   }
   function clearAudioPlayers() {
+    state.linuxAudio?.close();
+    state.linuxAudio = null;
     state.audioPlayers.forEach((player) => { player.audio.pause(); player.audio.removeAttribute('src'); player.audio.load(); player.source?.disconnect(); player.gain?.disconnect(); });
     state.audioPlayers = []; elements.video.muted = state.masterMuted;
   }
@@ -407,27 +513,49 @@
     if (token !== state.loadToken) return Promise.resolve(false);
     if (media.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return Promise.resolve(true);
     return new Promise((resolve, reject) => {
-      const cleanup = () => { media.removeEventListener('canplay', ready); media.removeEventListener('error', failed); };
-      const ready = () => { cleanup(); resolve(true); }, failed = () => { cleanup(); reject(new Error('Браузер не смог загрузить подготовленное превью.')); };
+      const cleanup = () => { clearTimeout(timeout); media.removeEventListener('canplay', ready); media.removeEventListener('error', failed); };
+      const ready = () => { cleanup(); resolve(true); }, failed = () => { cleanup(); reject(new Error('Не удалось воспроизвести подготовленное превью.')); };
+      const timeout = setTimeout(failed, 15000);
       media.addEventListener('canplay', ready, { once: true }); media.addEventListener('error', failed, { once: true });
+      if (media.error) failed();
     });
   }
-  async function prepareAudioPlayers(previews, token) {
-    clearAudioPlayers(); if (!previews.length) { syncPreviewAudio(); return token === state.loadToken; }
+  function connectAudioPlayers() {
     const Context = window.AudioContext || window.webkitAudioContext;
-    if (Context && !state.audioContext) state.audioContext = new Context();
-    previews.forEach((preview) => {
-      const audio = new Audio(); audio.preload = 'auto'; audio.crossOrigin = 'anonymous'; audio.src = preview.url;
-      let source = null, gain = null;
-      if (state.audioContext) { source = state.audioContext.createMediaElementSource(audio); gain = state.audioContext.createGain(); source.connect(gain); gain.connect(state.audioContext.destination); }
-      state.audioPlayers.push({ index: preview.index, audio, source, gain });
+    if (!Context || state.audioPlayers.every((player) => player.source)) return;
+    try {
+      state.audioContext ??= new Context();
+      for (const player of state.audioPlayers) {
+        if (player.source) continue;
+        const gain = state.audioContext.createGain();
+        const source = state.audioContext.createMediaElementSource(player.audio);
+        source.connect(gain);
+        gain.connect(state.audioContext.destination);
+        player.source = source;
+        player.gain = gain;
+        player.audio.volume = 1;
+        player.audio.muted = false;
+      }
+    } catch (error) {
+      console.warn('Не удалось подключить обработку звука предпросмотра:', error);
+    }
+    syncPreviewAudio();
+  }
+  async function prepareAudioPlayers(previews, token) {
+    clearAudioPlayers();
+    state.audioPlayers = previews.map(({ index, url }) => {
+      const audio = new Audio();
+      audio.preload = 'auto';
+      audio.crossOrigin = 'anonymous';
+      audio.src = url;
+      return { index, audio, source: null, gain: null };
     });
-    syncPreviewAudio(); syncAudioPlayback();
-    const readiness = await Promise.all(state.audioPlayers.map((player) => waitForMedia(player.audio, token)));
+    syncPreviewAudio();
+    const readiness = await Promise.all(state.audioPlayers.map(({ audio }) => waitForMedia(audio, token)));
     return token === state.loadToken && readiness.every(Boolean);
   }
   function resetPlayback() {
-    stopDemoPlayback(); state.scrubbing = false; state.resumeAfterScrub = false; elements.video.pause(); clearAudioPlayers(); setPlaying(false); state.position = 0;
+    pausePreview(); state.scrubbing = false; state.resumeAfterScrub = false; clearAudioPlayers(); state.position = 0;
   }
   function clearThumbnails() {
     const container = $('.timeline-thumbnails'); container.textContent = '';
@@ -493,15 +621,45 @@
     try {
       const info = await invoke('open_media', { path }); if (token !== state.loadToken) return;
       populateMedia(info); showWorkbenchLoading('Загрузка превью…'); elements.video.removeAttribute('src'); elements.video.load();
-      const preview = await invoke('prepare_preview', { path }); if (token !== state.loadToken) return;
-      elements.video.src = preview.url; elements.video.load(); if (!await waitForMedia(elements.video, token) || token !== state.loadToken) return;
+      let preview = await invoke('prepare_preview', { path }); if (token !== state.loadToken) return;
+      if (linuxDesktop) elements.video.crossOrigin = 'anonymous';
+      elements.video.src = preview.url; elements.video.load();
+      try {
+        if (!await waitForMedia(elements.video, token)) return;
+      } catch (error) {
+        if (token !== state.loadToken) return;
+        if (!linuxDesktop || preview.proxied) throw error;
+        showWorkbenchLoading('Перекодирование превью…');
+        preview = await invoke('prepare_preview', { path, forceProxy: true });
+        if (token !== state.loadToken) return;
+        elements.video.src = preview.url; elements.video.load();
+        if (!await waitForMedia(elements.video, token)) return;
+      }
+      if (token !== state.loadToken) return;
       showWorkbenchLoading('Создание кадров таймлайна…');
       const urls = await invoke('generate_thumbnails', { path }); if (token !== state.loadToken) return; if (!await loadThumbnails(urls, token) || token !== state.loadToken) return;
       showWorkbenchLoading(info.audio.length ? 'Подготовка звуковых дорожек…' : 'Завершение подготовки…');
-      const previews = info.audio.length ? await invoke('prepare_audio_previews', { path }) : []; if (token !== state.loadToken) return;
-      if (!await prepareAudioPlayers(previews, token) || token !== state.loadToken) return;
+      if (linuxDesktop && info.audio.length) {
+        let audioErrorShown = false;
+        const audio = new window.PreviewAudio(
+          (chunk, rate) => invoke('prepare_audio_chunk', { path, chunk, rate }),
+          (error) => {
+            console.warn('Ошибка звука предпросмотра:', error);
+            if (token !== state.loadToken || audioErrorShown) return;
+            audioErrorShown = true;
+            toast('Не удалось воспроизвести звук предпросмотра.', 'warning');
+          }
+        );
+        state.linuxAudio = audio;
+        syncPreviewAudio();
+        await audio.chunk(0, 1);
+      } else {
+        const previews = info.audio.length ? await invoke('prepare_audio_previews', { path }) : [];
+        if (token !== state.loadToken || !await prepareAudioPlayers(previews, token)) return;
+      }
+      if (token !== state.loadToken) return;
       $('#workbench-loading').hidden = true; $('.workbench').setAttribute('aria-busy', 'false');
-      $('#workspace-mode').textContent = preview.proxied ? 'Превью H.264 · экспорт из оригинала' : 'Файл открыт';
+      $('#workspace-mode').textContent = preview.proxied ? (linuxDesktop ? 'Превью WebM · экспорт из оригинала' : 'Превью H.264 · экспорт из оригинала') : 'Файл открыт';
     } catch (error) {
       if (token !== state.loadToken) return; const message = String(error); toast(message, 'error', { duration: 7000 });
       if (elements.workspace.hidden) showWelcome(); else showLoadingError(message);
@@ -530,8 +688,10 @@
   function updateEncoderOptions() {
     if (!state.encoderSupport) return;
     const nvidia = Array.from(elements.encoder.options).find((option) => option.value === 'NVIDIA NVENC'), intel = Array.from(elements.encoder.options).find((option) => option.value === 'Intel Quick Sync');
-    if (nvidia) nvidia.disabled = !state.encoderSupport.nvidia || (elements.codec.value === 'AV1' && !state.encoderSupport.nvidiaAv1);
-    if (intel) intel.disabled = !state.encoderSupport.intel;
+    const codec = elements.codec.value;
+    const support = state.encoderSupport;
+    if (nvidia) nvidia.disabled = !(codec === 'AV1' ? support.nvidiaAv1 : codec === 'H.264' ? support.nvidiaH264 : support.nvidia);
+    if (intel) intel.disabled = !(codec === 'AV1' ? support.intelAv1 : codec === 'H.264' ? support.intelH264 : support.intel);
     updatePresetLabels(); syncCombobox(elements.encoder);
   }
   function updateQuality() {
@@ -743,7 +903,7 @@
   function scheduleSave() {
     if (!desktop || !state.settingsReady) return; clearTimeout(state.saveTimer);
     state.saveTimer = setTimeout(() => {
-      const settings = { codec: elements.codec.value, encoder: elements.encoder.value, quality: Number(elements.quality.value), container: elements.container.value, audioCodec: $('#audio-codec').value, audioBitrate: Number($('#audio-bitrate').value), accentColor: $('#accent-color').value, contextMenu: Boolean(state.settings.contextMenu) };
+      const settings = { codec: elements.codec.value, encoder: elements.encoder.value, quality: Number(elements.quality.value), container: elements.container.value, audioCodec: $('#audio-codec').value, audioBitrate: Number($('#audio-bitrate').value), accentColor: systemAccentSupported ? state.settings.accentColor : $('#accent-color').value, contextMenu: Boolean(state.settings.contextMenu) };
       state.settings = { ...state.settings, ...settings }; invoke('save_settings', { settings: state.settings }).catch(() => {});
     }, 350);
   }
@@ -827,7 +987,7 @@
       const rect = surface.getBoundingClientRect();
       state.colorHsv.s = clamp((event.clientX - rect.left) / rect.width, 0, 1);
       state.colorHsv.v = 1 - clamp((event.clientY - rect.top) / rect.height, 0, 1);
-      applyAccent(hsvHex(state.colorHsv)); scheduleSave();
+      selectCustomAccent(hsvHex(state.colorHsv));
     };
     surface.addEventListener('pointerdown', (event) => { dragging = true; surface.setPointerCapture(event.pointerId); update(event); event.preventDefault(); });
     surface.addEventListener('pointermove', (event) => { if (dragging) update(event); });
@@ -840,12 +1000,12 @@
       else if (event.key === 'ArrowUp') state.colorHsv.v = clamp(state.colorHsv.v + step, 0, 1);
       else if (event.key === 'ArrowDown') state.colorHsv.v = clamp(state.colorHsv.v - step, 0, 1);
       else return;
-      event.preventDefault(); applyAccent(hsvHex(state.colorHsv)); scheduleSave();
+      event.preventDefault(); selectCustomAccent(hsvHex(state.colorHsv));
     });
-    $('#color-hue').addEventListener('input', (event) => { state.colorHsv.h = Number(event.target.value); applyAccent(hsvHex(state.colorHsv)); scheduleSave(); });
-    $('#color-hex').addEventListener('input', (event) => { const value = event.target.value.trim().replace(/^#/, ''); if (/^[0-9a-f]{6}$/i.test(value)) { applyAccent(`#${value}`); scheduleSave(); } });
+    $('#color-hue').addEventListener('input', (event) => { state.colorHsv.h = Number(event.target.value); selectCustomAccent(hsvHex(state.colorHsv)); });
+    $('#color-hex').addEventListener('input', (event) => { const value = event.target.value.trim().replace(/^#/, ''); if (/^[0-9a-f]{6}$/i.test(value)) { selectCustomAccent(`#${value}`); } });
     $('#color-hex').addEventListener('blur', (event) => { event.target.value = $('#accent-color').value.toUpperCase(); });
-    $('#accent-reset').addEventListener('click', () => { applyAccent('#fa5782'); scheduleSave(); });
+    $('#accent-reset').addEventListener('click', () => { selectCustomAccent('#fa5782'); });
     document.addEventListener('click', (event) => { if (!event.target.closest('.accent-setting')) setOpen(false); });
   }
 
@@ -867,9 +1027,19 @@
     audioSelects[0].innerHTML = '<option value="aac">AAC / M4A</option><option value="mp3">MP3</option><option value="opus">Opus / OGG</option><option value="flac">FLAC</option><option value="original">Оригинал</option><option value="wav" hidden disabled>WAV</option>';
     audioSelects[1].innerHTML = '<option value="128">128 kb/s</option><option value="192" selected>192 kb/s</option><option value="256">256 kb/s</option><option value="320">320 kb/s</option>';
     elements.exportModal.querySelector('.modal-card').innerHTML = `<button class="m-icon-button modal-close" data-close-modal type="button" aria-label="Закрыть">${icon('close')}</button><span class="modal-icon" id="export-modal-icon">${icon('film')}</span><p class="m-overline" id="export-modal-eyebrow">FFmpeg</p><h2 id="export-modal-title">Экспорт</h2><p id="export-modal-message">Обработка файла…</p><div class="export-progress" id="export-progress"><div><span id="export-progress-value">0%</span></div><div class="export-progress-track"><span id="export-progress-bar"></span></div></div><div class="export-review"><div><span>Файл</span><strong id="review-file"></strong></div><div><span>Формат</span><strong id="review-format"></strong></div><div><span>Фрагмент</span><strong id="review-trim"></strong></div></div><div class="modal-actions"><button class="m-btn m-btn--secondary" id="cancel-export" type="button">Отменить экспорт</button><button class="m-btn m-btn--primary" id="reveal-result" type="button" hidden>Показать в проводнике</button><button class="m-btn m-btn--secondary" id="export-done" data-close-modal type="button" hidden>Закрыть</button></div>`;
+    if (systemAccentSupported) {
+      const accent = document.createElement('label'); accent.className = 'm-switch-row context-setting';
+      accent.innerHTML = '<span><strong>Системный акцент</strong><small id="system-accent-status">Цвет из темы системы</small></span><span class="m-switch"><input id="system-accent-setting" type="checkbox" checked><span></span></span>';
+      $('.accent-setting', elements.helpModal).after(accent);
+      $('#system-accent-setting').addEventListener('change', (event) => {
+        followSystemAccent(event.target.checked);
+        scheduleSave();
+      });
+    }
     if (desktop) {
       const context = document.createElement('label'); context.className = 'm-switch-row context-setting';
       context.innerHTML = '<span><strong>Открыть через FFConverter</strong><small>Пункт в контекстном меню видеофайлов</small></span><span class="m-switch"><input id="context-menu-setting" type="checkbox"><span></span></span>';
+      if (linuxDesktop) $('small', context).textContent = 'Добавить FFConverter в меню «Открыть с помощью»';
       $('.modal-hint', elements.helpModal).before(context);
       const currentWindow = api.window.getCurrentWindow();
       $$('[data-window-action]').forEach((button) => button.addEventListener('click', async () => {
@@ -882,7 +1052,7 @@
     $('#cancel-export').addEventListener('click', async () => { if (!state.activeJob) return; $('#cancel-export').disabled = true; try { await invoke('cancel_export', { jobId: state.activeJob }); } catch (error) { toast(String(error), 'error'); $('#cancel-export').disabled = false; } });
     $('#reveal-result').addEventListener('click', () => invoke('reveal_file', { path: state.exportOutput }).catch((error) => toast(String(error), 'error')));
     $('#audio-codec').addEventListener('change', updateAudioSummary); $('#audio-bitrate').addEventListener('change', updateAudioSummary);
-    $('#accent-color').addEventListener('input', (event) => { applyAccent(event.target.value); scheduleSave(); });
+    $('#accent-color').addEventListener('input', (event) => { selectCustomAccent(event.target.value); });
     $('#keep-metadata').addEventListener('change', scheduleSave); $('#keep-subtitles').addEventListener('change', scheduleSave);
     $$('[data-add-effect]').forEach((button) => button.addEventListener('click', () => addEffect(button.dataset.addEffect)));
     $('#add-vfx-track').addEventListener('click', () => {
@@ -904,7 +1074,7 @@
     $$('#speed-control button').forEach((button) => button.addEventListener('click', () => { const effect = selectedEffect('speed'); if (effect) effect.rate = Number(button.dataset.speed); updateEffectClips(); }));
     $$('#blur-area-mode button').forEach((button) => button.addEventListener('click', () => {
       state.blurVisible = button.dataset.area === 'region';
-      elements.video.pause(); stopDemoPlayback(); setPlaying(false); state.cropVisible = false; elements.cropOverlay.hidden = true;
+      pausePreview(); state.cropVisible = false; elements.cropOverlay.hidden = true;
       if (state.blurVisible && !selectedEffect('blur')) addEffect('blur');
       const effect = selectedEffect('blur');
       if (effect) {
@@ -928,10 +1098,16 @@
       $$('#preset-grid button').forEach((button) => { const preset = presets[button.dataset.preset]; button.classList.toggle('is-active', preset && preset.codec === elements.codec.value && preset.encoder === elements.encoder.value && preset.quality === Number(elements.quality.value)); });
       syncAllComboboxes(); updateQuality(); updateCompressionSummary(); updateAudioSummary();
     } catch {}
+    if (systemAccentSupported) {
+      state.settings.accentColor = $('#accent-color').value;
+      followSystemAccent(state.settings.followSystemAccent !== false);
+    }
     state.settingsReady = true; const currentWindow = api.window.getCurrentWindow(); await currentWindow.show(); await currentWindow.setFocus();
     $('#context-menu-setting').addEventListener('change', async (event) => {
       const enabled = event.target.checked;
-      try { await invoke('set_context_menu', { enabled }); state.settings.contextMenu = enabled; scheduleSave(); toast(enabled ? 'Пункт добавлен в контекстное меню.' : 'Пункт удалён из контекстного меню.', 'success'); }
+      try { await invoke('set_context_menu', { enabled }); state.settings.contextMenu = enabled; scheduleSave(); toast(linuxDesktop
+        ? (enabled ? 'FFConverter добавлен в меню «Открыть с помощью».' : 'FFConverter удалён из меню «Открыть с помощью».')
+        : (enabled ? 'Пункт добавлен в контекстное меню.' : 'Пункт удалён из контекстного меню.'), 'success'); }
       catch (error) { event.target.checked = !enabled; toast(String(error), 'error'); }
     });
     await api.event.listen('export-progress', ({ payload }) => { if (payload.jobId !== state.activeJob) return; const percent = Math.round(payload.percent); $('#export-progress-bar').style.width = `${percent}%`; $('#export-progress-value').textContent = `${percent}% · ${formatTime(payload.time)}`; });
@@ -964,12 +1140,21 @@
     state.duration = elements.video.duration; state.start = 0; state.end = elements.video.duration; state.originalWidth = elements.video.videoWidth || 1920; state.originalHeight = elements.video.videoHeight || 1080;
     $('#preview-resolution').textContent = `${state.originalWidth} × ${state.originalHeight}`; $('#width-input').value = String(state.originalWidth); $('#height-input').value = String(state.originalHeight); updateOutputName(); updateTimeline();
   });
-  elements.video.addEventListener('timeupdate', () => { if (state.isDemo) return; if (elements.video.currentTime >= state.end && state.playing) { elements.video.pause(); setPlaying(false); seek(state.start); return; } seek(elements.video.currentTime, true); syncAudioPlayback(); });
-  elements.video.addEventListener('play', () => { setPlaying(true); if (state.audioContext) state.audioContext.resume().catch(() => {}); syncAudioPlayback(); queueBlurPreviewFrame(); });
+  elements.video.addEventListener('timeupdate', () => {
+    if (state.isDemo || state.scrubbing || elements.video.seeking) return;
+    if (elements.video.currentTime >= state.end && state.playing) { pausePreview(); seek(state.start); return; }
+    seek(elements.video.currentTime, true); syncAudioPlayback();
+  });
+  elements.video.addEventListener('playing', () => { syncAudioPlayback(); queueBlurPreviewFrame(); });
+  elements.video.addEventListener('seeking', pauseAudioPlayers);
   elements.video.addEventListener('seeked', () => { syncAudioPlayback(); refreshBlurPreviewFrame(); });
-  elements.video.addEventListener('pause', () => { setPlaying(false); stopBlurPreviewUpdates(); state.audioPlayers.forEach((player) => player.audio.pause()); });
-  elements.video.addEventListener('ended', () => { setPlaying(false); state.audioPlayers.forEach((player) => player.audio.pause()); seek(state.start); });
-  elements.video.addEventListener('error', () => { if (!elements.video.getAttribute('src')) return; setPlaying(false); if (!desktop) toast('Этот формат не поддерживается браузерным предпросмотром.', 'warning'); });
+  elements.video.addEventListener('pause', () => {
+    if (!elements.video.paused) return;
+    if (state.playing) setPlaying(false);
+    stopBlurPreviewUpdates(); pauseAudioPlayers();
+  });
+  elements.video.addEventListener('ended', () => { pausePreview(); seek(state.start); });
+  elements.video.addEventListener('error', () => { if (!elements.video.getAttribute('src')) return; pausePreview(); if (!desktop) toast('Этот формат не поддерживается браузерным предпросмотром.', 'warning'); });
   elements.centerPlay.addEventListener('click', togglePlayback); elements.playButton.addEventListener('click', togglePlayback);
   $('#rewind-button').addEventListener('click', () => seek(state.position - 5)); $('#forward-button').addEventListener('click', () => seek(state.position + 5));
   $('#preview-speed').addEventListener('change', () => { state.previewSpeed = Number($('#preview-speed').value); syncEffectPlaybackRate(); });
@@ -1024,7 +1209,7 @@
     value = snapped(value, candidates); const gap = Math.min(.1, state.duration / 10);
     if (drag.mode === 'start') state.start = clamp(Math.min(value, state.end - gap), 0, state.duration);
     if (drag.mode === 'end') state.end = clamp(Math.max(value, state.start + gap), 0, state.duration);
-    if (drag.mode === 'playhead') scrubTo(value); updateTimeline();
+    if (drag.mode === 'playhead') scrubTo(value); else updateTimeline();
   }
   elements.timeline.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
@@ -1036,7 +1221,7 @@
     } else {
       drag = { mode: event.target.closest('[data-drag]')?.dataset.drag || 'playhead', pointerId: event.pointerId }; state.scrubbing = drag.mode === 'playhead' && !state.isDemo;
       if (drag.mode === 'playhead' && state.selectedEffect) { state.selectedEffect = null; updateEffectClips(); }
-      if (state.scrubbing) { state.resumeAfterScrub = state.playing && !elements.video.paused; elements.video.pause(); state.audioPlayers.forEach((player) => player.audio.pause()); }
+      if (state.scrubbing) { state.resumeAfterScrub = state.playing; pausePreview(); }
     }
     elements.timeline.setPointerCapture(event.pointerId); moveTimeline(event); event.preventDefault();
   });
@@ -1044,7 +1229,12 @@
   const finishTimelineDrag = (event) => {
     const activeDrag = drag; if (!activeDrag) return;
     drag = null; $('#snap-line').hidden = true;
-    if (state.scrubbing) { const resume = state.resumeAfterScrub; state.scrubbing = false; state.resumeAfterScrub = false; seek(state.position); if (resume) togglePlayback(); }
+    if (state.scrubbing) {
+      const resume = state.resumeAfterScrub;
+      state.scrubbing = false; state.resumeAfterScrub = false;
+      seek(state.position);
+      if (resume) startPlayback(false);
+    }
     const pointerId = event?.pointerId ?? activeDrag.pointerId;
     if (pointerId !== undefined && elements.timeline.hasPointerCapture(pointerId)) elements.timeline.releasePointerCapture(pointerId);
     updateOutputName();

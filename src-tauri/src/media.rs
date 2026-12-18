@@ -5,6 +5,24 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
+
+#[cfg(target_os = "linux")]
+static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn set_resource_dir(path: PathBuf) {
+    let _ = RESOURCE_DIR.set(path);
+}
+
+#[cfg(target_os = "linux")]
+pub fn xdg_dir(variable: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(variable).map(PathBuf::from).filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from).map(|home| home.join(fallback)))
+        .unwrap_or_else(|| PathBuf::from(".").join(fallback))
+}
+
 static USE_COMPAT_FFMPEG: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
@@ -42,13 +60,17 @@ pub struct MediaInfo {
 #[serde(rename_all = "camelCase")]
 pub struct EncoderSupport {
     pub nvidia: bool,
+    pub nvidia_h264: bool,
     pub nvidia_av1: bool,
     pub intel: bool,
+    pub intel_h264: bool,
+    pub intel_av1: bool,
     pub av1: bool,
     pub hevc: bool,
 }
 
-pub fn runtime_dir() -> PathBuf {
+#[cfg(not(target_os = "linux"))]
+fn runtime_dir() -> PathBuf {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
     if let Some(dir) = exe_dir {
         let portable = dir.join("runtime");
@@ -59,6 +81,26 @@ pub fn runtime_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("runtime")
 }
 
+#[cfg(target_os = "linux")]
+pub fn data_dir() -> PathBuf {
+    let dir = xdg_dir("XDG_CONFIG_HOME", ".config").join("local.ffconverter");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[cfg(target_os = "linux")]
+pub fn cache_dir() -> PathBuf {
+    let dir = xdg_dir("XDG_CACHE_HOME", ".cache").join("local.ffconverter");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cache_dir() -> PathBuf {
+    data_dir().join("cache")
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn data_dir() -> PathBuf {
     let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from(".")).join("data");
@@ -67,10 +109,22 @@ pub fn data_dir() -> PathBuf {
 }
 
 fn command(program: &str) -> Command {
-    let mut command = Command::new(runtime_dir().join(program));
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    command
+    #[cfg(target_os = "linux")]
+    {
+        let program = program.strip_suffix(".exe").unwrap_or(program);
+        let bundled = RESOURCE_DIR.get().map(|dir| dir.join("runtime").join(program));
+        if let Some(path) = bundled.filter(|path| path.is_file()) {
+            return Command::new(path);
+        }
+        Command::new(program)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut command = Command::new(runtime_dir().join(program));
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        command
+    }
 }
 
 pub fn probe(path: &str) -> Result<MediaInfo, String> {
@@ -135,7 +189,10 @@ pub fn probe(path: &str) -> Result<MediaInfo, String> {
 }
 
 fn compat_available() -> bool {
-    runtime_dir().join("compat").join("ffmpeg.exe").is_file()
+    #[cfg(target_os = "linux")]
+    { false }
+    #[cfg(not(target_os = "linux"))]
+    { runtime_dir().join("compat").join("ffmpeg.exe").is_file() }
 }
 
 fn hardware_encoder(name: &str) -> bool {
@@ -154,8 +211,11 @@ fn hardware_encoder(name: &str) -> bool {
 }
 
 pub fn encoders() -> Result<EncoderSupport, String> {
-    let output = command("ffmpeg.exe").args(["-hide_banner", "-encoders"]).output()
+    let output = ffmpeg().args(["-hide_banner", "-encoders"]).output()
         .map_err(|e| format!("Не удалось запустить FFmpeg: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("Не удалось получить список кодировщиков: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut nvidia = text.contains("hevc_nvenc") && hardware_encoder("hevc_nvenc");
     if !nvidia && USE_COMPAT_FFMPEG.load(Ordering::Relaxed) {
@@ -163,8 +223,11 @@ pub fn encoders() -> Result<EncoderSupport, String> {
     }
     Ok(EncoderSupport {
         nvidia,
+        nvidia_h264: text.contains("h264_nvenc") && hardware_encoder("h264_nvenc"),
         nvidia_av1: text.contains("av1_nvenc") && hardware_encoder("av1_nvenc"),
         intel: text.contains("hevc_qsv") && hardware_encoder("hevc_qsv"),
+        intel_h264: text.contains("h264_qsv") && hardware_encoder("h264_qsv"),
+        intel_av1: text.contains("av1_qsv") && hardware_encoder("av1_qsv"),
         av1: text.contains("libsvtav1"),
         hevc: text.contains("libx265"),
     })

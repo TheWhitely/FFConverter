@@ -4,15 +4,20 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::{Mutex, OnceLock},
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
+#[cfg(not(target_os = "linux"))]
+use std::path::Path;
 
 const APP_VERSION: &str = env!("FFCONVERTER_APP_VERSION");
+#[cfg(not(target_os = "linux"))]
 const DEFAULT_MANIFEST_URL: &str = "https://github.com/TheWhitely/FFConverter/releases/latest/download/latest.json";
+#[cfg(target_os = "linux")]
+const DEFAULT_MANIFEST_URL: &str = "https://github.com/TheWhitely/FFConverter/releases/latest/download/latest-linux-x86_64.json";
 
 #[derive(Clone, Deserialize)]
 pub struct UpdateManifest {
@@ -41,10 +46,15 @@ struct UpdateProgress {
     total: u64,
 }
 
+#[cfg(target_os = "linux")]
+type StagedUpdate = tempfile::TempPath;
+#[cfg(not(target_os = "linux"))]
+type StagedUpdate = PathBuf;
+
 #[derive(Default)]
 struct Session {
     manifest: Option<UpdateManifest>,
-    staged: Option<PathBuf>,
+    staged: Option<StagedUpdate>,
     downloading: bool,
 }
 
@@ -108,17 +118,29 @@ fn info(session: &Session) -> Result<UpdateInfo, String> {
 }
 
 pub fn check() -> Result<UpdateInfo, String> {
-    validate_url(&manifest_url())?;
-    let manifest = client(false)?.get(manifest_url()).send()
-        .map_err(|e| format!("Не удалось проверить обновления: {e}"))?
-        .error_for_status().map_err(|e| format!("Сервер обновлений вернул ошибку: {e}"))?
+    #[cfg(target_os = "linux")]
+    if appimage_path().is_err() {
+        return info(&session().lock().unwrap());
+    }
+    let url = manifest_url();
+    validate_url(&url)?;
+    let response = client(false)?.get(url).send()
+        .map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
+    #[cfg(target_os = "linux")]
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return info(&session().lock().unwrap());
+    }
+    let manifest = response.error_for_status().map_err(|e| format!("Сервер обновлений вернул ошибку: {e}"))?
         .json::<UpdateManifest>().map_err(|e| format!("Некорректный манифест обновления: {e}"))?;
     validate_url(&manifest.url)?;
     if manifest.sha256.len() != 64 || !manifest.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("В манифесте указана некорректная контрольная сумма.".into());
     }
     let mut session = session().lock().unwrap();
-    if session.manifest.as_ref().map(|old| &old.version) != Some(&manifest.version) {
+    if session.downloading {
+        return info(&session);
+    }
+    if session.manifest.as_ref().map(|old| (&old.version, &old.sha256)) != Some((&manifest.version, &manifest.sha256)) {
         session.staged = None;
     }
     session.manifest = Some(manifest);
@@ -130,6 +152,7 @@ fn emit_progress(app: &AppHandle, downloaded: u64, total: u64) {
     let _ = app.emit("update-progress", UpdateProgress { percent, downloaded, total });
 }
 
+#[cfg(not(target_os = "linux"))]
 fn extract(archive_path: &Path, staging: &Path) -> Result<PathBuf, String> {
     let file = File::open(archive_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Не удалось прочитать ZIP: {e}"))?;
@@ -175,27 +198,32 @@ pub fn download(app: AppHandle) -> Result<UpdateInfo, String> {
     let result = download_package(&app, &manifest);
     let mut session = session().lock().unwrap();
     session.downloading = false;
-    if let Ok(package) = result.as_ref() {
-        session.staged = Some(package.clone());
-    }
     match result {
-        Ok(_) => info(&session),
+        Ok(package) => {
+            session.staged = Some(package);
+            info(&session)
+        }
         Err(error) => Err(error),
     }
 }
 
-fn download_package(app: &AppHandle, manifest: &UpdateManifest) -> Result<PathBuf, String> {
+fn download_package(app: &AppHandle, manifest: &UpdateManifest) -> Result<StagedUpdate, String> {
     let directory = data_dir().join("update");
+    #[cfg(not(target_os = "linux"))]
     if directory.exists() {
         std::fs::remove_dir_all(&directory).map_err(|e| format!("Не удалось очистить старое обновление: {e}"))?;
     }
     std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    let archive_path = directory.join("download.zip");
     let response = client(true)?.get(&manifest.url).send()
         .map_err(|e| format!("Не удалось скачать обновление: {e}"))?
         .error_for_status().map_err(|e| format!("Не удалось скачать обновление: {e}"))?;
     let total = response.content_length().unwrap_or(0);
     let mut response = response;
+    #[cfg(target_os = "linux")]
+    let (mut file, archive_path) = tempfile::NamedTempFile::new_in(&directory).map_err(|e| e.to_string())?.into_parts();
+    #[cfg(not(target_os = "linux"))]
+    let archive_path = directory.join("download.zip");
+    #[cfg(not(target_os = "linux"))]
     let mut file = File::create(&archive_path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; 128 * 1024];
@@ -218,9 +246,72 @@ fn download_package(app: &AppHandle, manifest: &UpdateManifest) -> Result<PathBu
         return Err("Контрольная сумма обновления не совпадает. Загрузка отменена.".into());
     }
     emit_progress(app, downloaded, total.max(downloaded));
-    extract(&archive_path, &directory.join("staging"))
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Seek, SeekFrom};
+        drop(file);
+        let mut file = File::open(&archive_path).map_err(|e| e.to_string())?;
+        let mut signature = [0; 11];
+        file.read_exact(&mut signature).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(18)).map_err(|e| e.to_string())?;
+        let mut machine = [0; 2];
+        file.read_exact(&mut machine).map_err(|e| e.to_string())?;
+        if signature[..6] != *b"\x7fELF\x02\x01" || signature[8..] != *b"AI\x02" || machine != [62, 0] {
+            return Err("Обновление не содержит AppImage для Linux x86_64.".into());
+        }
+        Ok(archive_path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    { extract(&archive_path, &directory.join("staging")) }
 }
 
+#[cfg(target_os = "linux")]
+fn appimage_path() -> Result<PathBuf, String> {
+    let path = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|path| path.is_absolute())
+        .ok_or("Автообновление доступно при запуске AppImage.")?;
+    path.canonicalize().map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub fn install() -> Result<(), String> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let mut session = session().lock().unwrap();
+    let staged = session.staged.as_ref().ok_or("Обновление ещё не скачано.")?;
+    let image = appimage_path()?;
+    let parent = image.parent().ok_or("Не удалось определить папку AppImage.")?;
+    let work = tempfile::tempdir_in(parent).map_err(|e| format!("Не удалось записать обновление рядом с AppImage: {e}"))?;
+    let next = work.path().join("next.AppImage");
+    let backup = work.path().join("previous.AppImage");
+    fs::copy(staged, &next).map_err(|e| e.to_string())?;
+    let permissions = fs::metadata(&image).map_err(|e| e.to_string())?.permissions();
+    fs::set_permissions(&next, fs::Permissions::from_mode(permissions.mode() & 0o777)).map_err(|e| e.to_string())?;
+    File::open(&next).and_then(|file| file.sync_all()).map_err(|e| e.to_string())?;
+    fs::hard_link(&image, &backup).map_err(|e| e.to_string())?;
+    fs::rename(&next, &image).map_err(|e| e.to_string())?;
+
+    let mut restart = Command::new(&image);
+    for (name, value) in std::env::vars_os() {
+        if let (Some(name), Some(value)) = (name.to_str(), value.to_str()) {
+            if let Some(original) = name.strip_prefix("APPIMAGE_PRESERVED_") {
+                if value.is_empty() { restart.env_remove(original); } else { restart.env(original, value); }
+                restart.env_remove(name);
+            }
+        }
+    }
+    restart.env_remove("APPDIR").env_remove("APPIMAGE").env_remove("OWD").env_remove("ARGV0");
+    if let Err(error) = restart.spawn() {
+        if let Err(rollback) = fs::rename(&backup, &image) {
+            let saved = work.keep().join("previous.AppImage");
+            return Err(format!("Не удалось перезапустить FFConverter ({error}) и восстановить AppImage ({rollback}). Резервная копия: {}", saved.display()));
+        }
+        return Err(format!("Не удалось перезапустить FFConverter: {error}"));
+    }
+    session.staged = None;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn install() -> Result<(), String> {
     let package = session().lock().unwrap().staged.clone().ok_or("Обновление ещё не скачано.")?;
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;

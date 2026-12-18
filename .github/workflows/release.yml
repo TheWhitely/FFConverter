@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
@@ -14,6 +15,7 @@ env:
 
 jobs:
   windows:
+    if: github.event_name == 'push'
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -89,21 +91,88 @@ jobs:
           }
           $json = $manifest | ConvertTo-Json
           [IO.File]::WriteAllText("$PWD\dist\latest.json", $json, [Text.UTF8Encoding]::new($false))
+          Copy-Item runtime\FFmpeg-LICENSE.txt dist\FFmpeg-LICENSE.txt
 
-      - name: Publish release
-        shell: pwsh
+      - name: Upload Windows release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: FFConverter-windows-x86_64
+          path: |
+            dist/FFConverter-portable.zip
+            dist/latest.json
+            dist/FFmpeg-LICENSE.txt
+            dist/release-notes.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Linux packaging dependencies
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          $notes = [IO.File]::ReadAllText("$PWD\dist\release-notes.txt")
-          $notes += "`n`n[Полный changelog](https://github.com/$env:GITHUB_REPOSITORY/blob/main/CHANGELOG.md)"
-          gh release view $tag --repo $env:GITHUB_REPOSITORY --json id 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist\FFConverter-portable.zip dist\latest.json runtime\FFmpeg-LICENSE.txt --repo $env:GITHUB_REPOSITORY --clobber
-            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title "FFConverter $tag" --notes $notes
-          } else {
-            gh release create $tag dist\FFConverter-portable.zip dist\latest.json runtime\FFmpeg-LICENSE.txt --repo $env:GITHUB_REPOSITORY --title "FFConverter $tag" --notes $notes
-          }
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-gl gstreamer1.0-plugins-bad gstreamer1.0-libav
+      - name: Build AppImage and update manifest
+        run: |
+          scripts/build-appimage.sh
+          python3 - <<'PYTHON'
+          import json, os, re
+          from pathlib import Path
 
-      - name: Verify release assets
-        shell: pwsh
-        run: gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --json assets,url
+          version = re.search(r'^appVersion = "([^"]+)"', Path("src-tauri/Cargo.toml").read_text(), re.M)[1]
+          changelog = Path("CHANGELOG.md").read_text()
+          section = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog, re.M | re.S)
+          if not section:
+              raise SystemExit(f"Добавьте версию {version} в CHANGELOG.md")
+          name = "FFConverter-linux-x86_64.AppImage"
+          digest = Path(f"dist/{name}.sha256").read_text().split()[0]
+          repository, ref = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF_NAME"]
+          manifest = {
+              "version": version,
+              "url": f"https://github.com/{repository}/releases/download/{ref}/{name}",
+              "sha256": digest,
+              "notes": section[1].strip(),
+          }
+          Path("dist/latest-linux-x86_64.json").write_text(json.dumps(manifest, ensure_ascii=False))
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FFConverter-linux-x86_64
+          path: dist/
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'push'
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: FFConverter-windows-x86_64
+          path: windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: FFConverter-linux-x86_64
+          path: linux
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          cp windows/release-notes.txt release-notes.txt
+          printf '\n\n[Полный changelog](https://github.com/%s/blob/main/CHANGELOG.md)\n' "$GITHUB_REPOSITORY" >> release-notes.txt
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json id >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "FFConverter $tag" --notes-file release-notes.txt
+          fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+            windows/FFConverter-portable.zip windows/latest.json windows/FFmpeg-LICENSE.txt \
+            linux/FFConverter-linux-x86_64.AppImage linux/FFConverter-linux-x86_64.AppImage.sha256 linux/latest-linux-x86_64.json
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "FFConverter $tag" --notes-file release-notes.txt --draft=false --latest
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets,url
